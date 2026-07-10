@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Meeting Scheduler · Virtual Accountant</title>
+  <style>
+    :root {
+      --black: #000000;
+      --white: #ffffff;
+      --grey: #666666;
+      --line: #e5e5e5;
+      --accent: #314dd0;
+      --accent-dark: #2740a8;
+      --warn-bg: #fff8e6;
+      --warn-line: #f0d68a;
+      --ok: #1a7f4b;
+      --err: #c0362c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+      color: var(--black);
+      background: #fafafa;
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      justify-content: center;
+      padding: 40px 16px;
+    }
+    .card {
+      background: var(--white);
+      width: 100%;
+      max-width: 460px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 28px;
+    }
+    h1 {
+      font-size: 20px;
+      margin: 0 0 4px;
+      letter-spacing: -0.01em;
+    }
+    .sub { color: var(--grey); font-size: 13px; margin: 0 0 22px; }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--grey);
+      margin: 0 0 6px;
+    }
+    .field { margin-bottom: 18px; }
+    select, input {
+      width: 100%;
+      font: inherit;
+      font-size: 15px;
+      padding: 11px 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--white);
+      color: var(--black);
+    }
+    select:focus, input:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+    .row { display: flex; gap: 12px; }
+    .row .field { flex: 1; }
+    .teams {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-line);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: 13px;
+      line-height: 1.5;
+      margin-bottom: 20px;
+    }
+    .teams b { display: block; margin-bottom: 3px; }
+    .teams a { color: var(--accent-dark); }
+    button {
+      width: 100%;
+      font: inherit;
+      font-size: 15px;
+      font-weight: 600;
+      padding: 13px;
+      border: 0;
+      border-radius: 8px;
+      background: var(--accent);
+      color: var(--white);
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: var(--accent-dark); }
+    button:disabled { background: #c7ccdf; cursor: not-allowed; }
+    .status { font-size: 13px; margin-top: 14px; min-height: 18px; text-align: center; }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
+    .foot { margin-top: 22px; font-size: 11px; color: var(--grey); text-align: center; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Schedule a client meeting</h1>
+    <p class="sub">Opens a pre-filled meeting in your Teams app. It's a Teams meeting automatically — created under whichever account you're signed into.</p>
+
+    <div class="field">
+      <label for="client">Client</label>
+      <select id="client" disabled>
+        <option>Loading clients…</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="start">Start</label>
+        <input id="start" type="datetime-local" />
+      </div>
+      <div class="field" style="flex:0 0 120px">
+        <label for="dur">Length</label>
+        <select id="dur">
+          <option value="15">15 min</option>
+          <option value="30" selected>30 min</option>
+          <option value="45">45 min</option>
+          <option value="60">60 min</option>
+        </select>
+      </div>
+    </div>
+
+    <button id="create" disabled>Create meeting</button>
+    <div id="status" class="status"></div>
+
+    <p class="foot">Reads name + email only, from a locked-down view. Nothing is logged until you send the meeting in Teams.</p>
+  </main>
+
+  <script>
+    // --- Config -------------------------------------------------------------
+    // Anon key is safe to ship: RLS blocks it from every table; it can read
+    // ONLY the clients_meeting_picker view (client_id, client_name, email).
+    const SUPABASE_URL  = "https://kxlrxqewcnwcstzvyrcr.supabase.co";
+    const SUPABASE_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imt4bHJ4cWV3Y253Y3N0enZ5cmNyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODE0ODM2OTEsImV4cCI6MjA5NzA1OTY5MX0.5YDI8DKRgjP5o4IVUjzs3P2By9yY5ZyYB0RSKol1ZvY";
+    // Teams "new meeting" deep-link: opens the Teams DESKTOP app (falls back to
+    // web) and the event is inherently a Teams meeting — no toggle needed.
+    const TEAMS_NEW = "https://teams.microsoft.com/l/meeting/new";
+
+    const els = {
+      client: document.getElementById("client"),
+      start:  document.getElementById("start"),
+      dur:    document.getElementById("dur"),
+      create: document.getElementById("create"),
+      status: document.getElementById("status"),
+    };
+
+    // --- Helpers ------------------------------------------------------------
+    const pad = (n) => String(n).padStart(2, "0");
+
+    // ISO 8601 with local timezone offset, e.g. 2026-07-10T11:00:00+05:30.
+    // Teams resolves the meeting time from this offset; omitting it can shift
+    // the time when the machine tz differs from the org tz.
+    function fmtOffset(d) {
+      const off = -d.getTimezoneOffset();          // minutes east of UTC (IST = 330)
+      const sign = off >= 0 ? "+" : "-";
+      const abs = Math.abs(off);
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+             `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` +
+             `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+    }
+    // datetime-local input value: YYYY-MM-DDTHH:mm (local).
+    function toInputValue(d) {
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+             `T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    function nextHour() {
+      const d = new Date();
+      d.setHours(d.getHours() + 1, 0, 0, 0);
+      return d;
+    }
+    // Manual encoding so spaces become %20 (URLSearchParams uses '+', which
+    // Outlook renders literally in the subject line).
+    function qs(obj) {
+      return Object.entries(obj)
+        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+        .join("&");
+    }
+
+    function buildDeepLink({ email, clientName, start, durationMin }) {
+      const end = new Date(start.getTime() + durationMin * 60000);
+      const subject = `${clientName} <> ${"VA"}`;
+      return `${TEAMS_NEW}?` + qs({
+        subject:   subject,
+        attendees: email,               // external emails may not pre-fill (Teams uses UPNs)
+        startTime: fmtOffset(start),
+        endTime:   fmtOffset(end),
+      });
+    }
+
+    function setStatus(msg, kind) {
+      els.status.textContent = msg || "";
+      els.status.className = "status" + (kind ? " " + kind : "");
+    }
+
+    // --- Load clients -------------------------------------------------------
+    async function loadClients() {
+      try {
+        const res = await fetch(
+          `${SUPABASE_URL}/rest/v1/clients_meeting_picker` +
+          `?select=client_name,email&order=client_name.asc`,
+          { headers: { apikey: SUPABASE_ANON, Authorization: `Bearer ${SUPABASE_ANON}` } }
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const rows = await res.json();
+
+        els.client.innerHTML = "";
+        const placeholder = new Option("Select a client…", "");
+        placeholder.disabled = true;
+        placeholder.selected = true;
+        els.client.add(placeholder);
+
+        for (const r of rows) {
+          const o = new Option(r.client_name, r.email);
+          o.dataset.name = r.client_name;
+          els.client.add(o);
+        }
+        els.client.disabled = false;
+        setStatus(`${rows.length} clients loaded.`, "");
+      } catch (err) {
+        els.client.innerHTML = "<option>Couldn't load clients</option>";
+        setStatus("Failed to load clients: " + err.message, "err");
+      }
+    }
+
+    // --- Wire up ------------------------------------------------------------
+    function refreshCreateState() {
+      els.create.disabled = !els.client.value || !els.start.value;
+    }
+
+    els.client.addEventListener("change", refreshCreateState);
+    els.start.addEventListener("input", refreshCreateState);
+
+    els.create.addEventListener("click", () => {
+      const opt = els.client.selectedOptions[0];
+      if (!opt || !opt.value) return;
+      const start = new Date(els.start.value); // local time
+      if (isNaN(start)) { setStatus("Pick a valid start time.", "err"); return; }
+
+      const url = buildDeepLink({
+        email:       opt.value,
+        clientName:  opt.dataset.name,
+        start:       start,
+        durationMin: parseInt(els.dur.value, 10),
+      });
+      window.open(url, "_blank", "noopener");
+      setStatus(`Opening Teams for ${opt.dataset.name}. Confirm the client is on the invite, then Send.`, "ok");
+    });
+
+    // --- Init ---------------------------------------------------------------
+    els.start.value = toInputValue(nextHour());
+    loadClients();
+  </script>
+</body>
+</html>
